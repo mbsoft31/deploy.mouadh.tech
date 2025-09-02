@@ -1,0 +1,18 @@
+# Phase 1: ACME only (port 80). No redirects.
+server {
+  listen 80;
+  listen [::]:80;
+  server_name ${SERVER_NAMES};
+
+  # ACME challenge
+  location ^~ /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+    default_type "text/plain";
+  }
+
+  # Keep it silent otherwise (simple 200 helps debugging)
+  location / {
+    return 200 "ACME ready\n";
+    add_header Content-Type text/plain;
+  }
+}

@@ -1,11 +1,11 @@
 from fastapi import FastAPI
 
-app = FastAPI(title="FastAPI @ mouadh.tech")
-
-@app.get("/")
-def read_root():
-    return {"status": "ok", "message": "Hello from FastAPI at mouadh.tech!"}
+app = FastAPI(title="Mouadh FastAPI", version="1.0.0")
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"status": "ok"}
+
+@app.get("/")
+def root():
+    return {"hello": "mouadh.tech"}

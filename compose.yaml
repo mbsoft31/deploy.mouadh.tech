@@ -1,125 +1,189 @@
+name: deploy-multisite
+
 services:
-  # ---------- FastAPI at mouadh.tech ----------
+  # FastAPI app (Gunicorn+Uvicorn)
   app:
     build:
-      context: ./app
-    env_file: .env
+      context: .
+      dockerfile: Dockerfile
+    image: deploy-multisite/app:latest
+    restart: unless-stopped
+    environment:
+      - PORT=${APP_PORT}
     expose:
-      - "${APP_PORT}"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${APP_PORT}/health"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
+      - "8000"
+    networks:
+      - default
 
-  # ---------- Laravel: school.mouadh.tech ----------
-  school-php:
-    build:
-      context: ./school
-    working_dir: /var/www/school
-    volumes:
-      - ./school:/var/www/school
-    environment:
-      - APP_ENV=production
-      - APP_DEBUG=false
-      - DB_CONNECTION=pgsql
-      - DB_HOST=${SCHOOL_DB_HOST}
-      - DB_PORT=${SCHOOL_DB_PORT}
-      - DB_DATABASE=${SCHOOL_DB_NAME}
-      - DB_USERNAME=${SCHOOL_DB_USER}
-      - DB_PASSWORD=${SCHOOL_DB_PASS}
-      - REDIS_HOST=${SCHOOL_REDIS_HOST}
-      - REDIS_PORT=${SCHOOL_REDIS_PORT}
-      - REDIS_DB=${SCHOOL_REDIS_DB}
-    depends_on:
-      - postgres-school
-      - redis-school
-    restart: unless-stopped
-
-  postgres-school:
-    image: postgres:16-alpine
-    environment:
-      - POSTGRES_DB=${SCHOOL_DB_NAME}
-      - POSTGRES_USER=${SCHOOL_DB_USER}
-      - POSTGRES_PASSWORD=${SCHOOL_DB_PASS}
-    volumes:
-      - ./data/postgres_school:/var/lib/postgresql/data
-    restart: unless-stopped
-
-  redis-school:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    restart: unless-stopped
-
-  # ---------- Laravel: research.mouadh.tech ----------
-  research-php:
-    build:
-      context: ./research
-    working_dir: /var/www/research
-    volumes:
-      - ./research:/var/www/research
-    environment:
-      - APP_ENV=production
-      - APP_DEBUG=false
-      - DB_CONNECTION=pgsql
-      - DB_HOST=${RESEARCH_DB_HOST}
-      - DB_PORT=${RESEARCH_DB_PORT}
-      - DB_DATABASE=${RESEARCH_DB_NAME}
-      - DB_USERNAME=${RESEARCH_DB_USER}
-      - DB_PASSWORD=${RESEARCH_DB_PASS}
-      - REDIS_HOST=${RESEARCH_REDIS_HOST}
-      - REDIS_PORT=${RESEARCH_REDIS_PORT}
-      - REDIS_DB=${RESEARCH_REDIS_DB}
-    depends_on:
-      - postgres-research
-      - redis-research
-    restart: unless-stopped
-
-  postgres-research:
-    image: postgres:16-alpine
-    environment:
-      - POSTGRES_DB=${RESEARCH_DB_NAME}
-      - POSTGRES_USER=${RESEARCH_DB_USER}
-      - POSTGRES_PASSWORD=${RESEARCH_DB_PASS}
-    volumes:
-      - ./data/postgres_research:/var/lib/postgresql/data
-    restart: unless-stopped
-
-  redis-research:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    restart: unless-stopped
-
-  # ---------- Front door & ACME ----------
+  # Nginx reverse proxy + envsubst templates
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:alpine
+    restart: unless-stopped
     depends_on:
-      app:
-        condition: service_healthy
-      school-php:
-        condition: service_started
-      research-php:
-        condition: service_started
+      - app
+      - school-php
+      - research-php
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      # Used by envsubst for templates
+      - CERT_DOMAIN=${DOMAIN}
+      - SERVER_NAMES=${DOMAIN} www.${DOMAIN} school.${DOMAIN} research.${DOMAIN}
+      - APP_UPSTREAM=app:${APP_PORT}
+      # Optional: customize output dir (defaults to /etc/nginx/conf.d)
+      - NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/conf.d
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./app:/var/www/app:ro
+      # Template rendering: any *.template here becomes a conf under conf.d
+      - ./nginx/templates:/etc/nginx/templates:ro
+      # ACME webroot served by nginx (ro here)
+      - ./data/certbot/www:/var/www/certbot:ro
+      # Read-only letsencrypt for serving TLS certs
+      - ./data/letsencrypt:/etc/letsencrypt:ro
+      # Serve Laravel static assets directly
       - ./school:/var/www/school:ro
       - ./research:/var/www/research:ro
-      - ./data/certbot/www:/var/www/certbot:ro
-      - ./data/letsencrypt:/etc/letsencrypt:ro
-    environment:
-      - TZ=${TZ}
-    restart: unless-stopped
+    networks:
+      - default
 
+  # Certbot – no entrypoint override; run via setup.sh/renew.sh
   certbot:
     image: certbot/certbot:latest
+    restart: "no"
     volumes:
       - ./data/certbot/www:/var/www/certbot
       - ./data/letsencrypt:/etc/letsencrypt
-    entrypoint: /bin/sh
-    command: -c "echo 'Use docker compose run --rm certbot <args>'"
+    networks:
+      - default
 
+  # PHP-FPM for Laravel: school
+  school-php:
+    build:
+      context: .
+      dockerfile: docker/php-fpm.Dockerfile
+      args:
+        APP_DIR: school
+    image: deploy-multisite/php-fpm:school
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_DIR: school
+      # DB (Postgres)
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres-school
+      DB_PORT: "5432"
+      DB_DATABASE: ${SCHOOL_DB_DATABASE}
+      DB_USERNAME: ${SCHOOL_DB_USERNAME}
+      DB_PASSWORD: ${SCHOOL_DB_PASSWORD}
+      # Redis
+      REDIS_HOST: redis-school
+      REDIS_PORT: "6379"
+    volumes:
+      - ./school:/var/www/school
+    expose:
+      - "9000"
+    depends_on:
+      - postgres-school
+      - redis-school
+    networks:
+      - default
+
+  # PHP-FPM for Laravel: research
+  research-php:
+    build:
+      context: .
+      dockerfile: docker/php-fpm.Dockerfile
+      args:
+        APP_DIR: research
+    image: deploy-multisite/php-fpm:research
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_DIR: research
+      # DB (Postgres)
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres-research
+      DB_PORT: "5432"
+      DB_DATABASE: ${RESEARCH_DB_DATABASE}
+      DB_USERNAME: ${RESEARCH_DB_USERNAME}
+      DB_PASSWORD: ${RESEARCH_DB_PASSWORD}
+      # Redis
+      REDIS_HOST: redis-research
+      REDIS_PORT: "6379"
+    volumes:
+      - ./research:/var/www/research
+    expose:
+      - "9000"
+    depends_on:
+      - postgres-research
+      - redis-research
+    networks:
+      - default
+
+  # Postgres for school
+  postgres-school:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SCHOOL_DB_DATABASE}
+      POSTGRES_USER: ${SCHOOL_DB_USERNAME}
+      POSTGRES_PASSWORD: ${SCHOOL_DB_PASSWORD}
+    volumes:
+      - school-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SCHOOL_DB_USERNAME} -d ${SCHOOL_DB_DATABASE}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - default
+
+  # Postgres for research
+  postgres-research:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${RESEARCH_DB_DATABASE}
+      POSTGRES_USER: ${RESEARCH_DB_USERNAME}
+      POSTGRES_PASSWORD: ${RESEARCH_DB_PASSWORD}
+    volumes:
+      - research-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${RESEARCH_DB_USERNAME} -d ${RESEARCH_DB_DATABASE}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - default
+
+  # Redis for school
+  redis-school:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - school-redisdata:/data
+    networks:
+      - default
+
+  # Redis for research
+  redis-research:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - research-redisdata:/data
+    networks:
+      - default
+
+volumes:
+  school-pgdata:
+  research-pgdata:
+  school-redisdata:
+  research-redisdata:
+
+networks:
+  default:
+    driver: bridge

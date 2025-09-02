@@ -1,9 +1,0 @@
-data/letsencrypt/
-data/certbot/www/
-data/postgres_school/
-data/postgres_research/
-**/vendor/
-**/node_modules/
-*.log
-.DS_Store
-__pycache__/
